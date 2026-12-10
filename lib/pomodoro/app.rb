@@ -14,10 +14,15 @@ module Pomodoro
     NAME = 'Pomodoro'
     ICON_PNG = File.expand_path('../../assets/pomodoro.png', __dir__)
 
-    def initialize(settings_path: Settings::DEFAULT_PATH)
+    def initialize(settings_path: Settings::DEFAULT_PATH, clock: nil)
       @settings_path = settings_path
-      @timer = Timer.new(Settings.load(settings_path))
+      settings = Settings.load(settings_path)
+      @timer = clock ? Timer.new(settings, clock: clock) : Timer.new(settings)
       @spinboxes = {}
+      # What each control currently displays, so render only touches controls whose
+      # value changed. Every native text update allocates memory on macOS, so pushing
+      # identical text 5x a second all night grew memory without bound.
+      @shown = {}
       # LibUI stores each callback on the Ruby object of the control it belongs to.
       # Every control with a callback must stay referenced here, otherwise Ruby's GC
       # frees the callback and clicking the control segfaults.
@@ -52,11 +57,12 @@ module Pomodoro
       UI.box_set_padded(root, 1)
       UI.window_set_child(@window, root)
 
-      @phase_label = append(root, UI.new_label(''))
-      @time_label = append(root, UI.new_label(''))
+      @labels = {}
+      @labels[:phase] = append(root, UI.new_label(''))
+      @labels[:time] = append(root, UI.new_label(''))
       @progress = append(root, UI.new_progress_bar)
-      @info_label = append(root, UI.new_label(''))
-      @status_label = append(root, UI.new_label(''))
+      @labels[:info] = append(root, UI.new_label(''))
+      @labels[:status] = append(root, UI.new_label(''))
       UI.box_append(root, build_buttons, 0)
       UI.box_append(root, build_settings, 0)
     end
@@ -125,9 +131,13 @@ module Pomodoro
     end
 
     def on_tick
-      event = @timer.tick
-      handle(event) if event
-      render
+      # AppKit drains its autorelease pool only when user input arrives, not when a timer
+      # fires. Give each tick its own pool so an idle app doesn't hoard memory overnight.
+      MacIntegration.with_autorelease_pool do
+        event = @timer.tick
+        handle(event) if event
+        render
+      end
       1 # keep the LibUI timer running
     end
 
@@ -146,32 +156,48 @@ module Pomodoro
     # ---- rendering ----------------------------------------------------------
 
     def render
-      if @timer.finished?
-        render_finished
-      else
-        render_phase(@timer.current_phase)
+      view = @timer.finished? ? finished_view : phase_view(@timer.current_phase)
+      view[:status] = @status_label_text.to_s
+      view.each do |key, value|
+        next if @shown[key] == value
+
+        @shown[key] = value
+        update_control(key, value)
       end
-      UI.label_set_text(@status_label, @status_label_text.to_s)
     end
 
-    def render_phase(phase)
+    def update_control(key, value)
+      case key
+      when :progress then UI.progress_bar_set_value(@progress, value)
+      when :button then UI.button_set_text(@start_button, value)
+      when :title then UI.window_set_title(@window, value)
+      else UI.label_set_text(@labels.fetch(key), value)
+      end
+    end
+
+    def phase_view(phase)
       time = Pomodoro.format_time(@timer.remaining)
-      UI.label_set_text(@phase_label, phase.label.upcase)
-      UI.label_set_text(@time_label, "⏱  #{time}")
-      UI.progress_bar_set_value(@progress, (@timer.progress * 100).round.clamp(0, 100))
-      UI.label_set_text(@info_label, "Work session #{phase.work_index} of #{@timer.settings.short_breaks + 1}  ·  " \
-                                     "Cycle #{phase.cycle} of #{@timer.settings.long_breaks}")
-      UI.button_set_text(@start_button, start_button_text)
-      UI.window_set_title(@window, "#{time} - #{phase.label}")
+      settings = @timer.settings
+      {
+        phase: phase.label.upcase,
+        time: "⏱  #{time}",
+        progress: (@timer.progress * 100).floor.clamp(0, 100),
+        info: "Work session #{phase.work_index} of #{settings.short_breaks + 1}  ·  " \
+              "Cycle #{phase.cycle} of #{settings.long_breaks}",
+        button: start_button_text,
+        title: "#{time} - #{phase.label}"
+      }
     end
 
-    def render_finished
-      UI.label_set_text(@phase_label, 'ALL DONE!')
-      UI.label_set_text(@time_label, '⏱  00:00')
-      UI.progress_bar_set_value(@progress, 100)
-      UI.label_set_text(@info_label, "Completed #{@timer.work_sessions_total} work sessions")
-      UI.button_set_text(@start_button, 'Restart')
-      UI.window_set_title(@window, "#{NAME} - done")
+    def finished_view
+      {
+        phase: 'ALL DONE!',
+        time: '⏱  00:00',
+        progress: 100,
+        info: "Completed #{@timer.work_sessions_total} work sessions",
+        button: 'Restart',
+        title: "#{NAME} - done"
+      }
     end
 
     def start_button_text

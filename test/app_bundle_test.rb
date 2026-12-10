@@ -49,4 +49,9 @@ class MacIntegrationTest < Minitest::Test
     assert_nil Pomodoro::MacIntegration.apply_app_name('Pomodoro')
     assert_nil Pomodoro::MacIntegration.apply_dock_icon('/nope.png')
   end
+
+  def test_autorelease_pool_yields_and_returns_the_block_value
+    assert_equal 42, Pomodoro::MacIntegration.with_autorelease_pool { 42 }
+    assert_raises(RuntimeError) { Pomodoro::MacIntegration.with_autorelease_pool { raise 'boom' } }
+  end
 end

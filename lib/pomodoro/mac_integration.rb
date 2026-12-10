@@ -48,6 +48,35 @@ module Pomodoro
       nil
     end
 
+    # Runs the block inside its own Objective-C autorelease pool, so temporary objects
+    # that AppKit creates during the block are freed when it ends. Just yields off macOS.
+    def with_autorelease_pool
+      pool = autorelease_pool_functions
+      return yield unless pool
+
+      token = pool[:push].call
+      begin
+        yield
+      ensure
+        pool[:pop].call(token)
+      end
+    end
+
+    def autorelease_pool_functions
+      return @autorelease_pool_functions if defined?(@autorelease_pool_functions)
+
+      @autorelease_pool_functions =
+        if mac?
+          lib = Fiddle.dlopen('/usr/lib/libobjc.A.dylib')
+          {
+            push: Fiddle::Function.new(lib['objc_autoreleasePoolPush'], [], P),
+            pop: Fiddle::Function.new(lib['objc_autoreleasePoolPop'], [P], Fiddle::TYPE_VOID)
+          }
+        end
+    rescue StandardError
+      @autorelease_pool_functions = nil
+    end
+
     # ---- Objective-C runtime helpers ------------------------------------------
 
     def runtime
